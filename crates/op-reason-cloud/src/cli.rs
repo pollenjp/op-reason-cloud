@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
-use op_reason_cloud_core::{BrokerError, CommandOpRunner, Config, ProfileConfig};
+use op_reason_cloud_core::{
+    BrokerError, CallerContext, CommandOpRunner, Config, CredentialBroker, ProfileConfig,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -20,17 +22,45 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Emit AWS `credential_process` Version 1 JSON to stdout.
+    AwsCredentialProcess {
+        /// Profile name defined in config.toml (`aws-sso` or `aws-login`).
+        #[arg(long)]
+        profile: String,
+
+        /// Explicit reason override (otherwise reads OPREASON_CLOUD_REASON).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Show non-secret status of configuration and profiles.
     Status,
 }
 
-pub fn run() -> Result<ExitCode, BrokerError> {
+pub async fn run() -> Result<ExitCode, BrokerError> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Status => {
             run_status(cli.config.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::AwsCredentialProcess { profile, reason } => {
+            let config = load_config(cli.config.as_deref())?;
+            let caller = CallerContext::from_current_process(reason.as_deref());
+            let runner = CommandOpRunner::from_config(&config.op);
+            let broker = CredentialBroker::new(config, runner)?;
+            let creds = broker.get_aws_credentials(&profile, &caller).await?;
+            let json = creds.to_credential_process_json()?;
+            println!("{json}");
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn load_config(explicit: Option<&std::path::Path>) -> Result<Config, BrokerError> {
+    match explicit {
+        Some(path) => Config::load_from_path(path),
+        None => Config::load_default(),
     }
 }
 

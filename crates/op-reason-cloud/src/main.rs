@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match cli::run() {
+    match cli::run().await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err}");
