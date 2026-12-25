@@ -1,4 +1,6 @@
 mod cli;
+mod ipc;
+mod login;
 
 use std::process::ExitCode;
 

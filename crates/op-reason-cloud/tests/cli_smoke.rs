@@ -13,6 +13,17 @@ fn version_flag_prints_binary_name_and_semver() {
 }
 
 #[test]
+fn skill_subcommand_prints_agent_guide() {
+    let bin = env!("CARGO_BIN_EXE_op-reason-cloud");
+    let output = Command::new(bin).arg("skill").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("OPREASON_CLOUD_REASON"));
+    assert!(stdout.contains("aws-credential-process"));
+    assert!(stdout.contains("gcp-env"));
+}
+
+#[test]
 fn status_subcommand_never_prints_secrets_and_lists_profiles() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_path = dir.path().join("config.toml");
