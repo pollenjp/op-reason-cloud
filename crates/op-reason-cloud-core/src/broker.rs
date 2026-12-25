@@ -1,7 +1,10 @@
 use crate::aws_login::{self, AwsLoginCache};
 use crate::aws_sso::{self, AwsCredentials, AwsSsoCache, SSO_REFRESH_MARGIN_SECS};
-use crate::config::{AwsLoginProfile, AwsSsoProfile, Config, ProfileConfig, ProfileKind};
+use crate::config::{
+    AwsLoginProfile, AwsSsoProfile, Config, GcpProfile, ProfileConfig, ProfileKind,
+};
 use crate::error::BrokerError;
+use crate::gcp::{self, GcpAccessToken, GcpAuthorizedUser};
 use crate::op_runner::{BoxFuture, OpRunner};
 use crate::reason::CallerContext;
 use crate::secret::SecretString;
@@ -19,12 +22,14 @@ const CACHE_EXPIRY_MARGIN_SECS: i64 = 60;
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialKind {
     Aws,
+    Gcp,
 }
 
 /// Delivery-agnostic credential request passed from frontends into [`CredentialBroker`].
 ///
-/// Both v0.1 frontends and future frontends (Option B Virtual FS, per-process metadata
-/// proxy) construct this request without modifying the core broker.
+/// Both v0.1 frontends (`aws-credential-process`, `gcp-env`, IPC daemon) and future
+/// frontends (Option B Virtual FS, per-process `GCE_METADATA_HOST` proxy) construct
+/// this request without modifying the core broker.
 #[derive(Debug, Clone)]
 pub struct CredentialRequest {
     pub profile: String,
@@ -36,13 +41,14 @@ pub struct CredentialRequest {
 #[derive(Debug, Clone)]
 pub enum CredentialResponse {
     Aws(AwsCredentials),
+    Gcp(GcpAccessToken),
 }
 
 /// Extension boundary for credential delivery frontends.
 ///
 /// Future frontends (such as a FUSE/WinFsp virtual filesystem provider or a
-/// per-process `GCE_METADATA_HOST` HTTP proxy) implement this trait to render
-/// short-lived credentials produced by [`CredentialBroker`].
+/// per-process `GCE_METADATA_HOST` HTTP proxy for generic GCP ADC) implement
+/// this trait to render short-lived credentials produced by [`CredentialBroker`].
 pub trait CredentialFrontend: Send + Sync {
     type Output;
 
@@ -61,6 +67,7 @@ pub struct BrokerStatus {
     pub active_aws_sso_sessions: usize,
 }
 
+/// In-memory per-call cached credential.
 #[derive(Clone)]
 struct CachedCredential {
     value: CachedValue,
@@ -70,6 +77,7 @@ struct CachedCredential {
 #[derive(Clone)]
 enum CachedValue {
     Aws(AwsCredentials),
+    Gcp(GcpAccessToken),
 }
 
 /// In-memory rotated refresh token session for `aws login` (never written back to 1Password).
@@ -81,7 +89,8 @@ struct AwsLoginSession {
     session_expires_at: DateTime<Utc>,
 }
 
-/// In-memory refreshed SSO token session for `aws sso`.
+/// In-memory refreshed SSO token session for `aws sso` (avoids unnecessary OIDC refreshes
+/// within the daemon lifetime while still requiring `op-reason` per new caller root).
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct AwsSsoSession {
     initial_seed_hash: [u8; 32],
@@ -93,8 +102,11 @@ struct AwsSsoSession {
 
 #[derive(Default)]
 struct BrokerInner {
+    /// Per-call approval & short-lived credential cache, keyed by `(caller_root_id, profile_name)`.
     per_call_cache: HashMap<(String, String), CachedCredential>,
+    /// In-memory rotated `aws login` sessions, keyed by `profile_name`.
     aws_login_sessions: HashMap<String, AwsLoginSession>,
+    /// In-memory refreshed `aws sso` sessions, keyed by `profile_name`.
     aws_sso_sessions: HashMap<String, AwsSsoSession>,
 }
 
@@ -142,14 +154,17 @@ impl<R: OpRunner> CredentialBroker<R> {
         }
     }
 
+    /// Access the loaded configuration.
     pub fn config(&self) -> &Config {
         &self.config
     }
 
+    /// Access the underlying `OpRunner`.
     pub fn op_runner(&self) -> &R {
         &self.op_runner
     }
 
+    /// Inspect non-secret runtime cache/session counts.
     pub fn status(&self) -> BrokerStatus {
         let now = Utc::now();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -161,6 +176,7 @@ impl<R: OpRunner> CredentialBroker<R> {
         }
     }
 
+    /// Clear all cached credentials and in-memory rotation sessions (zeroizing secrets).
     pub fn clear_cache(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.per_call_cache.clear();
@@ -168,10 +184,12 @@ impl<R: OpRunner> CredentialBroker<R> {
         guard.aws_sso_sessions.clear();
     }
 
+    /// Fulfill a delivery-agnostic [`CredentialRequest`] at the current wall-clock time.
     pub async fn fulfill(&self, req: CredentialRequest) -> Result<CredentialResponse, BrokerError> {
         self.fulfill_at(req, Utc::now()).await
     }
 
+    /// Fulfill a [`CredentialRequest`] using an explicit timestamp (for deterministic tests).
     pub async fn fulfill_at(
         &self,
         req: CredentialRequest,
@@ -184,9 +202,16 @@ impl<R: OpRunner> CredentialBroker<R> {
                     .await?;
                 Ok(CredentialResponse::Aws(creds))
             }
+            CredentialKind::Gcp => {
+                let token = self
+                    .get_gcp_access_token_at(&req.profile, &req.caller, now)
+                    .await?;
+                Ok(CredentialResponse::Gcp(token))
+            }
         }
     }
 
+    /// Obtain short-lived AWS STS credentials for an `aws-sso` or `aws-login` profile.
     pub async fn get_aws_credentials(
         &self,
         profile_name: &str,
@@ -196,6 +221,7 @@ impl<R: OpRunner> CredentialBroker<R> {
             .await
     }
 
+    /// Deterministic-time variant of [`Self::get_aws_credentials`].
     pub async fn get_aws_credentials_at(
         &self,
         profile_name: &str,
@@ -248,6 +274,54 @@ impl<R: OpRunner> CredentialBroker<R> {
         }
     }
 
+    /// Obtain a short-lived GCP access token (with optional SA impersonation).
+    pub async fn get_gcp_access_token(
+        &self,
+        profile_name: &str,
+        caller: &CallerContext,
+    ) -> Result<GcpAccessToken, BrokerError> {
+        self.get_gcp_access_token_at(profile_name, caller, Utc::now())
+            .await
+    }
+
+    /// Deterministic-time variant of [`Self::get_gcp_access_token`].
+    pub async fn get_gcp_access_token_at(
+        &self,
+        profile_name: &str,
+        caller: &CallerContext,
+        now: DateTime<Utc>,
+    ) -> Result<GcpAccessToken, BrokerError> {
+        let profile = self.config.profile(profile_name)?.clone();
+        let gcp_profile = match profile {
+            ProfileConfig::Gcp(p) => p,
+            other => {
+                return Err(BrokerError::ProfileKindMismatch {
+                    profile: profile_name.to_owned(),
+                    expected: ProfileKind::Gcp.as_str(),
+                    actual: other.kind().as_str(),
+                });
+            }
+        };
+
+        if let Some(CachedValue::Gcp(token)) =
+            self.lookup_per_call_cache(&caller.caller_root_id, profile_name, now)
+        {
+            return Ok(token);
+        }
+
+        let token = self
+            .exchange_gcp(profile_name, &gcp_profile, caller, now)
+            .await?;
+        self.store_per_call_cache(
+            &caller.caller_root_id,
+            profile_name,
+            CachedValue::Gcp(token.clone()),
+            token.expires_at,
+            now,
+        );
+        Ok(token)
+    }
+
     async fn exchange_aws_sso(
         &self,
         profile_name: &str,
@@ -263,6 +337,7 @@ impl<R: OpRunner> CredentialBroker<R> {
         let cache = AwsSsoCache::from_secret_json(&raw_secret)?;
         let seed_hash = cache.seed_fingerprint();
 
+        // Check if broker memory already has a newer valid access token or rotated refresh token for this seed.
         let mem_session = {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.aws_sso_sessions.get(profile_name).and_then(|s| {
@@ -314,6 +389,7 @@ impl<R: OpRunner> CredentialBroker<R> {
             )
             .await?;
 
+            // Keep refreshed SSO token in broker memory (lock held briefly, no I/O).
             {
                 let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.aws_sso_sessions.insert(
@@ -340,6 +416,7 @@ impl<R: OpRunner> CredentialBroker<R> {
         caller: &CallerContext,
         now: DateTime<Utc>,
     ) -> Result<AwsCredentials, BrokerError> {
+        // Always read from 1Password on cache miss so op-reason enforces approval per caller root.
         let reason = caller.format_op_reason("aws-login", profile_name);
         let raw_secret = self
             .op_runner
@@ -348,6 +425,8 @@ impl<R: OpRunner> CredentialBroker<R> {
         let cache = AwsLoginCache::from_secret_json(&raw_secret)?;
         let seed_hash = cache.refresh_token.sha256_fingerprint();
 
+        // Select the in-memory rotated refresh token if this 1Password seed already has an active
+        // (non-expired) session in daemon memory; otherwise start from the 1Password seed.
         let (active_refresh_token, existing_session_exp) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.prune_expired(now);
@@ -361,6 +440,7 @@ impl<R: OpRunner> CredentialBroker<R> {
                     )
                 }
                 _ => {
+                    // Seed changed (fresh login) or previous session expired -> drop old state.
                     guard.aws_login_sessions.remove(profile_name);
                     (cache.refresh_token.clone(), None)
                 }
@@ -378,6 +458,7 @@ impl<R: OpRunner> CredentialBroker<R> {
         )
         .await?;
 
+        // Store rotated refresh token in memory ONLY (never write back to 1Password).
         if let Some(rotated) = result.rotated_refresh_token {
             let session_expires_at = existing_session_exp.unwrap_or_else(|| {
                 now + Duration::seconds(profile.session_max_lifetime_secs as i64)
@@ -394,6 +475,27 @@ impl<R: OpRunner> CredentialBroker<R> {
         }
 
         Ok(result.credentials)
+    }
+
+    async fn exchange_gcp(
+        &self,
+        profile_name: &str,
+        profile: &GcpProfile,
+        caller: &CallerContext,
+        now: DateTime<Utc>,
+    ) -> Result<GcpAccessToken, BrokerError> {
+        let action = if profile.impersonate_service_account.is_some() {
+            "gcp-impersonate"
+        } else {
+            "gcp-oauth"
+        };
+        let reason = caller.format_op_reason(action, profile_name);
+        let raw_secret = self
+            .op_runner
+            .read_secret(&profile.credentials_ref, &reason)
+            .await?;
+        let creds = GcpAuthorizedUser::from_secret_json(&raw_secret)?;
+        gcp::obtain_gcp_token(&self.http, profile, &creds, now).await
     }
 
     fn lookup_per_call_cache(

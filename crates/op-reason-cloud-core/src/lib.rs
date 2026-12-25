@@ -6,6 +6,7 @@ pub mod aws_sso;
 pub mod broker;
 pub mod config;
 pub mod error;
+pub mod gcp;
 pub mod op_runner;
 pub mod reason;
 pub mod secret;
