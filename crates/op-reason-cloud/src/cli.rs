@@ -3,7 +3,7 @@ use op_reason_cloud_core::{
     BrokerError, CallerContext, CommandOpRunner, Config, CredentialBroker, ProfileConfig,
 };
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -33,6 +33,21 @@ pub enum Commands {
         reason: Option<String>,
     },
 
+    /// Inject short-lived GCP access token env vars into a child process (`gcloud`, `terraform`, etc.).
+    GcpEnv {
+        /// Profile name defined in config.toml (`gcp`).
+        #[arg(long)]
+        profile: String,
+
+        /// Explicit reason override (otherwise reads OPREASON_CLOUD_REASON).
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Command and arguments to run with CLOUDSDK_AUTH_ACCESS_TOKEN and GOOGLE_OAUTH_ACCESS_TOKEN.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
     /// Show non-secret status of configuration and profiles.
     Status,
 }
@@ -54,6 +69,18 @@ pub async fn run() -> Result<ExitCode, BrokerError> {
             println!("{json}");
             Ok(ExitCode::SUCCESS)
         }
+        Commands::GcpEnv {
+            profile,
+            reason,
+            cmd,
+        } => {
+            let config = load_config(cli.config.as_deref())?;
+            let caller = CallerContext::from_current_process(reason.as_deref());
+            let runner = CommandOpRunner::from_config(&config.op);
+            let broker = CredentialBroker::new(config, runner)?;
+            let token = broker.get_gcp_access_token(&profile, &caller).await?;
+            run_gcp_child(&cmd, &token)
+        }
     }
 }
 
@@ -61,6 +88,56 @@ fn load_config(explicit: Option<&std::path::Path>) -> Result<Config, BrokerError
     match explicit {
         Some(path) => Config::load_from_path(path),
         None => Config::load_default(),
+    }
+}
+
+fn run_gcp_child(
+    cmd: &[String],
+    token: &op_reason_cloud_core::gcp::GcpAccessToken,
+) -> Result<ExitCode, BrokerError> {
+    let (program, args) = cmd
+        .split_first()
+        .ok_or_else(|| BrokerError::Config("gcp-env requires a command after `--`".to_owned()))?;
+
+    let mut child = Command::new(program);
+    child
+        .args(args)
+        .env(
+            "CLOUDSDK_AUTH_ACCESS_TOKEN",
+            token.access_token.expose_secret(),
+        )
+        .env(
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+            token.access_token.expose_secret(),
+        );
+
+    if let Some(qp) = &token.quota_project_id {
+        child
+            .env("CLOUDSDK_BILLING_QUOTA_PROJECT", qp)
+            .env("GOOGLE_CLOUD_QUOTA_PROJECT", qp);
+    }
+
+    let status = child
+        .status()
+        .map_err(|e| BrokerError::Io(format!("failed to execute '{program}': {e}")))?;
+
+    Ok(exit_code_from_status(status))
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        ExitCode::from((code & 0xFF) as u8)
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let sig = status.signal().unwrap_or(1);
+            ExitCode::from(((128 + sig) & 0xFF) as u8)
+        }
+        #[cfg(not(unix))]
+        {
+            ExitCode::FAILURE
+        }
     }
 }
 
