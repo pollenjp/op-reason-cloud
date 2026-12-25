@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (fmt, clippy, test, build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Development shell
+        run: nix develop path:./nix --command true
+      - name: Format
+        run: nix develop path:./nix --command cargo fmt --all --check
+      - name: Clippy
+        run: nix develop path:./nix --command cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: nix develop path:./nix --command cargo test --locked --workspace
+      - name: Build
+        run: nix develop path:./nix --command cargo build --locked --workspace
+
+  nix-lock-age:
+    name: Nix flake lock age (>= 7 days)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Verify nix/flake.lock pins nixpkgs published at least 7 days earlier
+        run: nix run 'github:pollenjp/dotfiles?dir=nix#flake-lock-age' -- check nix
+
+  windows:
+    name: Windows (fmt, clippy, test, build)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Active toolchain
+        run: rustup show active-toolchain
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build
+        run: cargo build --locked --workspace
