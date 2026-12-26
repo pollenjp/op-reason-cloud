@@ -1,0 +1,4 @@
+# Link the C runtime statically on Windows MSVC so op-reason-cloud.exe does not
+# require the Visual C++ Redistributable (vcruntime140.dll).
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

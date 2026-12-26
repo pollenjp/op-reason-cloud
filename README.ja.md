@@ -54,6 +54,40 @@ aws / gcloud / terraform (または AI コーディングエージェント)
 
 ## インストール
 
+### リリースからインストール (Linux / WSL)
+
+各 GitHub Release では、静的リンクの Linux バイナリ（`op-reason-cloud-x86_64-linux`・`op-reason-cloud-aarch64-linux`）と対応する `.sha256` ファイルを配布しています。配置前に必ず SHA-256 を検証してください:
+
+```sh
+arch=$(uname -m)   # x86_64 または aarch64
+base=https://github.com/pollenjp/op-reason-cloud/releases/latest/download
+curl -fLO "${base}/op-reason-cloud-${arch}-linux"
+curl -fLO "${base}/op-reason-cloud-${arch}-linux.sha256"
+sha256sum -c "op-reason-cloud-${arch}-linux.sha256"
+install -m 755 "op-reason-cloud-${arch}-linux" ~/.local/bin/op-reason-cloud
+```
+
+### リリースからインストール (Windows)
+
+各 GitHub Release では `op-reason-cloud-x86_64-windows.zip`（`op-reason-cloud.exe`・`skill/SKILL.md`・README・ライセンスを同梱）と `op-reason-cloud-x86_64-windows.zip.sha256` を配布しています。ダウンロード後に SHA-256 を検証し、既定の配置先（`op-reason --settings` が導入済み判定に参照する `%LOCALAPPDATA%\Programs\op-reason-cloud`）へ展開してください:
+
+```powershell
+$base = 'https://github.com/pollenjp/op-reason-cloud/releases/latest/download'
+$zip = "$env:TEMP\op-reason-cloud-x86_64-windows.zip"
+Invoke-WebRequest "$base/op-reason-cloud-x86_64-windows.zip" -OutFile $zip -UseBasicParsing
+Invoke-WebRequest "$base/op-reason-cloud-x86_64-windows.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
+$want = (Get-Content "$zip.sha256").Split(' ')[0]
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $want) { throw 'the SHA-256 does not match' }
+$dest = "$env:LOCALAPPDATA\Programs\op-reason-cloud"
+$stage = "$env:TEMP\op-reason-cloud-extract"
+Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+Expand-Archive -Path $zip -DestinationPath $stage -Force
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+Copy-Item "$stage\op-reason-cloud-x86_64-windows\*" -Destination $dest -Recurse -Force
+```
+
+新しい端末から `op-reason-cloud.exe` を実行できるよう、`%LOCALAPPDATA%\Programs\op-reason-cloud` をユーザー環境変数 `PATH` に追加してください。
+
 ### ソースからビルド
 
 ```sh
@@ -64,12 +98,6 @@ Nix を使う場合（Linux / macOS）:
 
 ```sh
 nix develop path:./nix --command cargo build --release --locked
-```
-
-Windows では、`op-reason --settings` が導入済み判定に参照する既定配置先は次のパスを想定しています:
-
-```text
-%LOCALAPPDATA%\Programs\op-reason-cloud\op-reason-cloud.exe
 ```
 
 動作確認:

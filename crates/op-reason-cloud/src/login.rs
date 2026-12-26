@@ -190,6 +190,11 @@ fn discover_default_cache_file(kind: LoginKind) -> Result<PathBuf, BrokerError> 
 }
 
 fn default_gcp_adc_path(home: &Path) -> PathBuf {
+    if let Some(cfg_dir) = std::env::var_os("CLOUDSDK_CONFIG")
+        && !cfg_dir.is_empty()
+    {
+        return PathBuf::from(cfg_dir).join("application_default_credentials.json");
+    }
     #[cfg(windows)]
     {
         if let Some(appdata) = dirs::config_dir() {
@@ -197,11 +202,6 @@ fn default_gcp_adc_path(home: &Path) -> PathBuf {
                 .join("gcloud")
                 .join("application_default_credentials.json");
         }
-    }
-    if let Some(cfg_dir) = std::env::var_os("CLOUDSDK_CONFIG")
-        && !cfg_dir.is_empty()
-    {
-        return PathBuf::from(cfg_dir).join("application_default_credentials.json");
     }
     home.join(".config")
         .join("gcloud")

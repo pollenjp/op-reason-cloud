@@ -5,6 +5,7 @@ use op_reason_cloud_core::{
     BrokerError, BrokerStatus, CallerContext, Config, CredentialBroker, OpRunner, SecretString,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -511,12 +512,11 @@ async fn shutdown_signal() {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use op_reason_cloud_core::OpRef;
     use op_reason_cloud_core::op_runner::BoxFuture;
-    use std::os::unix::fs::PermissionsExt;
 
     struct DummyOpRunner;
 
@@ -539,8 +539,11 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_socket_ipc_round_trip_and_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("run").join("broker.sock");
         let endpoint = IpcEndpoint::UnixSocket(sock_path.clone());
@@ -575,6 +578,49 @@ mod tests {
         .expect("daemon should respond");
 
         match resp {
+            DaemonResponse::Status(st) => {
+                assert_eq!(st.cached_per_call_entries, 0);
+                assert_eq!(st.active_aws_login_sessions, 0);
+            }
+            _ => panic!("expected Status response"),
+        }
+
+        server_task.abort();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn named_pipe_ipc_round_trip() {
+        let pipe_name = format!(r"\\.\pipe\op-reason-cloud-test-{}", std::process::id());
+        let endpoint = IpcEndpoint::NamedPipe(pipe_name);
+        let broker = CredentialBroker::new(Config::default(), DummyOpRunner).unwrap();
+
+        let server_ep = endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = serve_daemon(broker, &server_ep).await;
+        });
+
+        let mut resp = None;
+        for _ in 0..50 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                try_request(&endpoint, &DaemonRequest::Status),
+            )
+            .await
+            .unwrap()
+            {
+                Ok(Some(r)) => {
+                    resp = Some(r);
+                    break;
+                }
+                Ok(None) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(err) => panic!("unexpected IPC error while waiting for pipe: {err}"),
+            }
+        }
+
+        match resp.expect("daemon named pipe did not respond in time") {
             DaemonResponse::Status(st) => {
                 assert_eq!(st.cached_per_call_entries, 0);
                 assert_eq!(st.active_aws_login_sessions, 0);

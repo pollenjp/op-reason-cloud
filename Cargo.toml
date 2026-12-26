@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/op-reason-cloud-core", "crates/op-reason-cloud"]
+members = ["crates/op-reason-cloud-core", "crates/op-reason-cloud", "xtask"]
 resolver = "3"
 
 [workspace.package]
