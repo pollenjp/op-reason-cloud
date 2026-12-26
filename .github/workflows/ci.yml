@@ -30,6 +30,8 @@ jobs:
         run: nix develop path:./nix --command cargo test --locked --workspace
       - name: Build
         run: nix develop path:./nix --command cargo build --locked --workspace
+      - name: Release notes check
+        run: nix develop path:./nix --command cargo run --locked -p xtask -- release-notes
 
   nix-lock-age:
     name: Nix flake lock age (>= 7 days)

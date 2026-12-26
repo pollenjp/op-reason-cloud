@@ -54,6 +54,44 @@ aws / gcloud / terraform (or AI coding agent)
 
 ## Installation
 
+### From a Release (Linux / WSL)
+
+Each GitHub Release provides static Linux executables (`op-reason-cloud-x86_64-linux` and
+`op-reason-cloud-aarch64-linux`) and a matching `.sha256` checksum file. Verify the checksum before installing:
+
+```sh
+arch=$(uname -m)   # x86_64 or aarch64
+base=https://github.com/pollenjp/op-reason-cloud/releases/latest/download
+curl -fLO "${base}/op-reason-cloud-${arch}-linux"
+curl -fLO "${base}/op-reason-cloud-${arch}-linux.sha256"
+sha256sum -c "op-reason-cloud-${arch}-linux.sha256"
+install -m 755 "op-reason-cloud-${arch}-linux" ~/.local/bin/op-reason-cloud
+```
+
+### From a Release (Windows)
+
+Each GitHub Release provides `op-reason-cloud-x86_64-windows.zip` (containing `op-reason-cloud.exe`, `skill/SKILL.md`,
+the READMEs, and the licenses) and `op-reason-cloud-x86_64-windows.zip.sha256`. Download, verify the SHA-256 hash, and
+extract into `%LOCALAPPDATA%\Programs\op-reason-cloud` (the default install path detected by `op-reason --settings`):
+
+```powershell
+$base = 'https://github.com/pollenjp/op-reason-cloud/releases/latest/download'
+$zip = "$env:TEMP\op-reason-cloud-x86_64-windows.zip"
+Invoke-WebRequest "$base/op-reason-cloud-x86_64-windows.zip" -OutFile $zip -UseBasicParsing
+Invoke-WebRequest "$base/op-reason-cloud-x86_64-windows.zip.sha256" -OutFile "$zip.sha256" -UseBasicParsing
+$want = (Get-Content "$zip.sha256").Split(' ')[0]
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $want) { throw 'the SHA-256 does not match' }
+$dest = "$env:LOCALAPPDATA\Programs\op-reason-cloud"
+$stage = "$env:TEMP\op-reason-cloud-extract"
+Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+Expand-Archive -Path $zip -DestinationPath $stage -Force
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+Copy-Item "$stage\op-reason-cloud-x86_64-windows\*" -Destination $dest -Recurse -Force
+```
+
+Add `%LOCALAPPDATA%\Programs\op-reason-cloud` to your user `PATH` so `op-reason-cloud.exe` is available in new
+terminals.
+
 ### Build from Source
 
 ```sh
@@ -64,12 +102,6 @@ Or with Nix (Linux / macOS):
 
 ```sh
 nix develop path:./nix --command cargo build --release --locked
-```
-
-On Windows, the expected default install path for `op-reason` settings detection is:
-
-```text
-%LOCALAPPDATA%\Programs\op-reason-cloud\op-reason-cloud.exe
 ```
 
 Verify installation:

@@ -1,0 +1,143 @@
+name: Release
+
+# Builds release binaries/archives when a v* tag is pushed and attaches them to a
+# draft GitHub Release whose notes are extracted from CHANGELOG.md.
+# The maintainer reviews the draft release before publishing it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate tag and CHANGELOG
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify tag matches Cargo.toml and CHANGELOG.md
+        run: cargo run --locked -p xtask -- release-notes "${GITHUB_REF_NAME}" >/dev/null
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: [validate]
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Add Rust target
+        run: rustup target add "${TARGET}"
+      - name: Build (static, musl)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --target "${TARGET}" --package op-reason-cloud
+      - name: Package assets and SHA-256
+        run: |
+          mkdir -p dist
+          name="op-reason-cloud-${ARCH}-linux"
+          cp "target/${TARGET}/release/op-reason-cloud" "dist/${name}"
+          chmod 0755 "dist/${name}"
+          "dist/${name}" --version
+          (cd dist && sha256sum "${name}" >"${name}.sha256")
+          cat "dist/${name}.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86_64
+    needs: [validate]
+    timeout-minutes: 25
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Active toolchain
+        run: rustup show active-toolchain
+      - name: Build (MSVC, static CRT)
+        run: cargo build --locked --release --package op-reason-cloud
+      - name: Package zip and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archiveStem = 'op-reason-cloud-x86_64-windows'
+          $zipName = "$archiveStem.zip"
+          $stageRoot = Join-Path $PWD 'stage'
+          $stageDir = Join-Path $stageRoot $archiveStem
+          $distDir = Join-Path $PWD 'dist'
+
+          Remove-Item -Path $stageRoot, $distDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path (Join-Path $stageDir 'skill') -Force | Out-Null
+          New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+
+          $exe = Join-Path $PWD 'target\release\op-reason-cloud.exe'
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "op-reason-cloud.exe --version failed with exit code $LASTEXITCODE" }
+
+          Copy-Item -Path $exe -Destination (Join-Path $stageDir 'op-reason-cloud.exe')
+          Copy-Item -Path 'README.md', 'README.ja.md', 'LICENSE-MIT', 'LICENSE-APACHE' -Destination $stageDir
+          Copy-Item -Path 'skill\SKILL.md' -Destination (Join-Path $stageDir 'skill\SKILL.md')
+
+          $zipPath = Join-Path $distDir $zipName
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path $distDir "$zipName.sha256"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.Encoding]::ASCII)
+          Get-Content -Path $shaPath
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: [linux, windows]
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums
+        run: (cd dist && sha256sum -c ./*.sha256)
+      - name: Generate release notes
+        run: |
+          cargo run --locked -p xtask -- release-notes "${GITHUB_REF_NAME}" >"${RUNNER_TEMP}/notes.md"
+          cat "${RUNNER_TEMP}/notes.md"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file "${RUNNER_TEMP}/notes.md"
