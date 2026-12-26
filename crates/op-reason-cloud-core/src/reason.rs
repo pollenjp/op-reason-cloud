@@ -24,6 +24,7 @@ const MAX_REASON_CHARS: usize = 512;
 const MAX_SOURCE_CHARS: usize = 64;
 
 /// Maximum length for captured parent command summary.
+#[cfg(target_os = "linux")]
 const MAX_CMD_CHARS: usize = 160;
 
 /// Encode a reason string with the `pct:` prefix using shell-inert characters
